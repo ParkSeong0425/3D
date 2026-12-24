@@ -1,0 +1,192 @@
+--- a/Core/Inc/a_motor.h
++++ b/Core/Inc/a_motor.h
+@@ -22,6 +22,8 @@
+ #define AM_ID               1       /* threeD 에서 온 Y 동작 (run.c MI · MO · PO · HMI JOG) 이 쓰는 A 의 Y */
+ #define AM_BAUD             115200
+ #define AM_MAX_RPM          3000
++#define AM_BATTERY_WARNING  0x0730u
++#define AM_BATTERY_FAULT    0x0731u
+ 
+ /* 1구간 절대위치 이동 */
+ #define AM_ACC_DEC_MS       500
+--- a/Core/Src/a_motor.c
++++ b/Core/Src/a_motor.c
+@@ -6,6 +6,7 @@
+ #include "save.h"          /* save.fp 속도 · 가감속 (speed_rpm · accdec_ms) */
+ #include "status.h"        /* Motor_Stop : 긴급정지 · 알람이면 안 움직임 */
+ #include "alarm.h"         /* MOVE_MS (AM_Arrive 기다림 제한 8초) */
++#include "debug.h"
+ #include "fram.h"          /* FRAM_YRead : Y init 끝에 FRAM 높이로 칠판 맞춤 (11/27) */
+ #include <stdarg.h>
+ #include <stdlib.h>
+@@ -102,6 +103,35 @@ int AM_ReadReg(uint8_t id, uint16_t reg, int32_t *out, uint8_t qty, uint8_t trie
+     return 1;
+ }
+ 
++/* H0B_34: 16-bit drive alarm code, or -1 if the drive does not answer. */
++static int read_drive_alarm(uint8_t id, uint32_t wait_ms)
++{
++    int32_t code;
++    uint16_t previous;
++
++    if (!AM_ReadReg(id, R_ALARM, &code, 1, 1, wait_ms)) return -1;
++
++    previous = am[id].alarm;
++    am[id].alarm = (uint16_t)code;
++    if (id == 3 || id == 6) {
++        if (code == AM_BATTERY_WARNING && previous != AM_BATTERY_WARNING)
++            Log_Debug("AIM ID %u: ER.730 encoder battery low", (unsigned)id);
++        if (code == AM_BATTERY_FAULT)
++            Remember_pos[id] = 0;
++    }
++
++    return code;
++}
++
++static int x_battery_allows_motion(uint8_t id)
++{
++    int code;
++
++    if (Motor_Stop()) return 0;
++    code = read_drive_alarm(id, Y_RX_MS);
++    return code >= 0 && code != AM_BATTERY_FAULT && !Motor_Stop();
++}
++
+ /* % → rpm : 100% = FP 11 Y 속도 (0 이면 AM_MAX_RPM) */
+ static int speed_rpm(int percent)
+ {
+@@ -145,6 +175,7 @@ int x_move(uint8_t id, int32_t pulse, int percent)
+             speed_rpm(percent),
+             accdec_ms(),
+             AM_WAIT_MS)
++        && x_battery_allows_motion(id)
+         && write_regs(id, R_DI4_LOGIC, 1, 1);
+ }
+ 
+@@ -179,7 +210,7 @@ int x_home(uint8_t id)
+     write_regs(id, R_HOME_SLOW,    1, AM_HOME_LO_RPM);
+     write_regs(id, R_HOME_TORQUE,  1, ax[id].home_torque);  /* 축마다 (설정표) */
+ 
+-    if (write_regs(id, R_HOME_START, 1, 4) == 0) return 0;  /* 4 = 원점 출발 (못 보내면 바로 실패) */
++    if (!x_battery_allows_motion(id) || !write_regs(id, R_HOME_START, 1, 4)) return 0;  /* 4 = 원점 출발 (못 보내면 바로 실패) */
+     osDelay(AM_HOME_ACC_MS);                                /* 이전 원점완료 신호 꺼질 시간 */
+     return 1;
+ }
+@@ -201,6 +232,7 @@ int home_end(uint8_t id)
+ {
+     int32_t state;                                                      /* DO 상태 H0B_05 : 2 = DO2 (원점 + 5cm 도착) */
+ 
++    if ((id == 3 || id == 6) && (am[id].alarm == AM_BATTERY_FAULT || Motor_Stop())) return 0;
+     if (AM_ReadReg(id, R_DO_STATE, &state, 1, MOTOR_RETRY, Y_RX_MS) == 0) return 0;
+     if ((state & 2) == 0) return 0;                                     /* 아직 (닿기 전 · 5cm 가는 중) */
+     if (write_regs(id, R_HOME_START, 1, 6) == 0) return 0;              /* 지금 자리 = 0 */
+@@ -243,6 +275,7 @@ int AM_Jog(uint8_t id, int dir, int percent)
+     if (id == 2 || id == 5 || id == 6) dir = dir;   /* 바로 달린 모터 (t1 · t2 · x2) : 그대로 */
+ 
+     if (write_regs(id, R_JOG_SPEED, 1, speed_rpm(percent)) == 0) return 0;   /* 속도 */
++    if ((id == 3 || id == 6) && !x_battery_allows_motion(id)) return 0;
+     if (dir == 1) return write_regs(id, R_DI8_LOGIC, 1, 1);     /* + 로 (JOG+) */
+     return write_regs(id, R_DI9_LOGIC, 1, 1);                    /* - 로 (JOG-) */
+ }
+@@ -271,7 +304,6 @@ int AM_Read(uint8_t id)
+ {
+     static uint8_t count[Dual_ID + 1] = {0, 0, 2, 4, 6, 8, 10};   /* 대마다 몇 바퀴째 (고장 코드 묻기용, 어긋나게 시작) */
+     int32_t pulse;              /* 위치 펄스 */
+-    int32_t code;               /* 고장 코드 */
+ 
+     if (id == 3 || id == 6) {                                               /* ① X : 토크 · DI · DO · 위치 한 번에 (11/26) */
+         uint16_t w[6];                                                      /*    0B02 토크 · 0B03 DI 2칸 · 0B05 DO · 0B07 위치 2칸 */
+@@ -296,7 +328,7 @@ int AM_Read(uint8_t id)
+     count[id]++;
+     if (count[id] >= 1000 / MOTOR_MS) {                       /* ② 고장 코드 : 대마다 약 1초에 한 번 */
+         count[id] = 0;
+-        if (AM_ReadReg(id, R_ALARM, &code, 1, 1, MOTOR_WAIT_MS)) am[id].alarm = (uint16_t)code;   /* 못 받으면 그대로 (1초 뒤 다시) */
++        read_drive_alarm(id, MOTOR_WAIT_MS);
+     }
+     return 1;
+ }
+@@ -340,6 +372,7 @@ int AM_Init(uint8_t id)
+         && write_regs(id, R_HOME_ACC,     1, AM_HOME_ACC_MS)
+         && write_regs(id, R_HOME_TIMEOUT, 1, AM_HOME_TIMEOUT_MS)
+         && write_regs(id, R_HOME_OFFSET,  2, ax[id].offset, ax[id].offset >> 16)   /* 설정표, 32bit : 아래 16 → 위 16 */
++        && ((id != 3 && id != 6) || x_battery_allows_motion(id))
+         && write_regs(id, R_DI2_LOGIC, 1, 1);             /* 서보 켜기 (DI2) */
+     if (ok == 0) return 0;
+ 
+--- a/Core/Src/alarm.c
++++ b/Core/Src/alarm.c
+@@ -77,9 +77,12 @@ int A_03(void)
+ {
+     for (uint8_t id = 1; id <= Dual_ID; id++) {
+         uint16_t code = am[id].alarm;                                   /* 칠판 (Bus_Task AM_Read) */
++        int is_x = id == 3 || id == 6;
+         int no = 3;                                                     /* 알람 번호 : Y 03 */
+         char *text;                                                     /* 알람 이름 */
+ 
++        if (is_x && code == AM_BATTERY_WARNING) continue;
++        if ((state.now == 'I' || state.now == 'H') && !(is_x && code == AM_BATTERY_FAULT)) continue;
+         if (code == 0 || code == 0x950 || code == 0x952 || code == 0x601) continue;   /* 정상 · 빼는 것 : 다음 대 */
+         if (id % 3 == 2) no = 4;                                        /* 틸트 */
+         if (id % 3 == 0) no = 2;                                        /* X */
+@@ -95,6 +98,7 @@ int A_03(void)
+         else if (code == 0x650) text = "over temperature";
+         else if (code == 0x668) text = "home mode mismatch";
+         else if (code == 0xA33) text = "encoder fault";
++        else if (is_x && code == AM_BATTERY_FAULT) text = "encoder battery fault (ER.731)";
+         else if (code == 0x941) text = "parameter needs power off";
+         else if (code == 0x900) text = "emergency stop DI on";
+         else                    text = "see manual (ER. = value)";
+@@ -156,7 +160,11 @@ static int bus_alarm(void)
+    안 보는 때 : 긴급정지 · 알람 (이미 멈춤) · I 원점 전 · H 원점 중 (threeD 때 원점 끝에서 대답이 늦은 적 있음) */
+ void Alarm_Drive(void)
+ {
+-    if (Motor_Stop() || state.now == 'I' || state.now == 'H') return;
++    if (Motor_Stop()) return;
++    if (state.now == 'I' || state.now == 'H') {
++        A_03();
++        return;
++    }
+ 
+     if (bus_alarm()) return;    /* 대답 없음 11 · 05 ~ 07 */
+     if (x_hit()) return;        /* X 부딪힘 → 02 (11/26) */
+--- a/Core/Src/run.c
++++ b/Core/Src/run.c
+@@ -56,6 +56,7 @@ int motor_basic_init(void)
+         return 1;
+     }
+ 
++    if (am[3].alarm == AM_BATTERY_FAULT || am[6].alarm == AM_BATTERY_FAULT) return 0;
+     A_10(0, 0);                        /* 못 감 → 알람 10 (이미 알람이면 그대로) : RESET → RUN 으로 다시 */
+     Log_Debug(LOG_HOME_FAIL);
+     return 0;
+@@ -112,7 +113,7 @@ int MO(int n, int x, int y, int lift_speed, int tilt_speed, int delay, int retur
+ {
+     osDelay(delay);                                             /* 0. 출발 대기 */
+     /* TM_C(tilt_speed);  A_07(TM_Arrive(0)); */                /* 1. 틸트 가운데 (TL57 · t_motor, 다음 주) */
+-    x_move(n * 3, X_MM(x), lift_speed);                         /* 2. X 출발 */
++    if (!x_move(n * 3, X_MM(x), lift_speed)) return 0;
+     y_move(n * 3 - 2, Y_MM(y), lift_speed);                     /* 3. Y 출발 */
+     A_05(AM_Arrive(n * 3, X_MM(x)));                            /*    X 도착 (못 가면 알람 05) */
+     A_06(AM_Arrive(n * 3 - 2, Y_MM(y)));                        /*    Y 도착 (못 가면 알람 06) */
+@@ -153,7 +154,11 @@ static uint8_t home_two(uint8_t a, uint8_t b)
+     int b_end;                                  /* 이번 바퀴에 b 가 끝났나 */
+ 
+     if (a == 1) { y_home(a); y_home(b); }                       /* 1. 둘 같이 출발 : Y */
+-    if (a == 3) { x_home(a); x_home(b); }                       /*                  X */
++    if (a == 3 && (!x_home(a) || !x_home(b))) {
++        AM_Stop(a);
++        AM_Stop(b);
++        return 0;
++    }
+     while (osKernelGetTickCount() - start < AM_HOME_TIMEOUT_MS && state.now == 'H') {   /* 2. 60초 · 원점 중일 때만 */
+         a_end = home_end(a);
+         b_end = home_end(b);
+@@ -208,7 +213,7 @@ int I(void)
+     /* 2. 550 떼기 (X 원점 전이라 "지금 칠판 + mm") */
+     if (x_id) {
+         x_target = am[x_id].pos + X_MM(x_mm);
+-        x_move(x_id, x_target, Y_UP_PERCENT);
++        if (!x_move(x_id, x_target, Y_UP_PERCENT)) return 0;
+         if (AM_Arrive(x_id, x_target) == 0) return 0;
+     }
+ 
